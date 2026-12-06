@@ -1,0 +1,14 @@
+# anvilcolors — Anvil item-rename color and formatting plugin (& and hex codes).
+# Config: plugins/anvilcolors/config.yml
+commands = ["anvilcolors"]
+
+command-permission-op = 2
+
+[command-permissions]
+"anvilcolors" = "anvilcolors.admin"
+
+[permissions]
+"anvilcolors.admin" = "op"
+"anvilcolors.color.*" = "op"
+"anvilcolors.color.hex" = "op"
+"anvilcolors.format.*" = "op"
