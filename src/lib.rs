@@ -18,27 +18,9 @@ use beichen_plugin_bindings::bindings::beichenmc::plugin::types::{ChatTarget, Pr
 use beichen_plugin_bindings::bindings::beichenmc::plugin::{
     inventory, log, player, server, storage,
 };
+use beichen_plugin_bindings::bindings::item_meta;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-
-mod item_meta {
-    wit_bindgen::generate!({
-        world: "extension",
-        inline: r#"
-            package beichenmc:item-meta@0.1.0;
-
-            interface item-meta {
-                get-item-name: func(stack: list<u8>) -> option<string>;
-            }
-
-            world extension {
-                import item-meta;
-            }
-        "#,
-    });
-
-    pub use beichenmc::item_meta::item_meta::get_item_name;
-}
 
 const CONFIG_FILE: &str = "config.yml";
 const PREFIX: &str = "<gold>[Anvil]</gold> ";
