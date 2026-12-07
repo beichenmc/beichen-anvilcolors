@@ -4,6 +4,9 @@
 //! Translates `&0..&f`, `&k..&r`, `&#RRGGBB`, `#RRGGBB`, and `&x&R&R&G&G&B&B` color/format codes
 //! in `PrepareAnvilEvent` item renames with granular per-code permission gates and `italics` mode
 //! (`force` | `remove` | `none`), configurable in `config.yml`.
+//!
+//! Reads and writes item display names via host `item-meta::get-item-name` and
+//! `inventory::set-item-name` so the guest never loads `mc-data` tables into WASM memory.
 
 use std::sync::LazyLock;
 
@@ -12,15 +15,52 @@ use beichen_plugin_bindings::bindings;
 use beichen_plugin_bindings::bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
 use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{self, Event, EventKind};
 use beichen_plugin_bindings::bindings::beichenmc::plugin::types::{ChatTarget, Priority};
-use beichen_plugin_bindings::bindings::beichenmc::plugin::{log, player, server, storage};
-use mc_protocol::item::{DataComponent, ItemStack, comp};
-use mc_protocol::text::{LEGACY_COLORS, Style, Text, TextColor, TextContent};
-use mc_protocol::{Decode, Encode};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::{
+    inventory, log, player, server, storage,
+};
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+mod item_meta {
+    wit_bindgen::generate!({
+        world: "extension",
+        inline: r#"
+            package beichenmc:item-meta@0.1.0;
+
+            interface item-meta {
+                get-item-name: func(stack: list<u8>) -> option<string>;
+            }
+
+            world extension {
+                import item-meta;
+            }
+        "#,
+    });
+
+    pub use beichenmc::item_meta::item_meta::get_item_name;
+}
 
 const CONFIG_FILE: &str = "config.yml";
 const PREFIX: &str = "<gold>[Anvil]</gold> ";
+
+const LEGACY_COLOR_NAMES: [&str; 16] = [
+    "black",
+    "dark_blue",
+    "dark_green",
+    "dark_aqua",
+    "dark_red",
+    "dark_purple",
+    "gold",
+    "gray",
+    "dark_gray",
+    "blue",
+    "green",
+    "aqua",
+    "red",
+    "light_purple",
+    "yellow",
+    "white",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ItalicsMode {
@@ -75,35 +115,71 @@ fn load_config() -> Config {
     serde_yaml::from_str(&text).unwrap_or_default()
 }
 
-fn plain_text(t: &Text, out: &mut String) {
-    if let TextContent::Text(ref s) = t.content {
-        out.push_str(s);
+/// Lightweight Minecraft JSON text component (no `mc-protocol` / `mc-data` dependency).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct JsonText {
+    #[serde(default)]
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    underlined: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strikethrough: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    obfuscated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra: Vec<JsonText>,
+}
+
+impl JsonText {
+    fn has_style(&self) -> bool {
+        self.color.is_some()
+            || self.bold.is_some()
+            || self.italic.is_some()
+            || self.underlined.is_some()
+            || self.strikethrough.is_some()
+            || self.obfuscated.is_some()
     }
+
+    fn is_rgb_color(&self) -> bool {
+        self.color.as_deref().is_some_and(|c| c.starts_with('#'))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RunStyle {
+    color: Option<String>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
+}
+
+fn plain_text(t: &JsonText, out: &mut String) {
+    out.push_str(&t.text);
     for child in &t.extra {
         plain_text(child, out);
     }
 }
 
-/// Remove a stray trailing `&` immediately before an `Rgb` run (left when the
+/// Remove a stray trailing `&` immediately before an `#RRGGBB` run (left when the
 /// host's built-in `#RRGGBB` matcher sees `&#RRGGBB`).
-fn strip_amp_before_rgb(t: &mut Text) -> bool {
+fn strip_amp_before_rgb(t: &mut JsonText) -> bool {
     let mut changed = false;
-    if let TextContent::Text(ref mut s) = t.content
-        && s.ends_with('&')
-        && t.extra
-            .first()
-            .is_some_and(|c| matches!(c.style.color, Some(TextColor::Rgb(_))))
-    {
-        s.pop();
+    if t.text.ends_with('&') && t.extra.first().is_some_and(JsonText::is_rgb_color) {
+        t.text.pop();
         changed = true;
     }
     for i in 0..t.extra.len() {
-        if i + 1 < t.extra.len()
-            && matches!(t.extra[i + 1].style.color, Some(TextColor::Rgb(_)))
-            && let TextContent::Text(ref mut s) = t.extra[i].content
-            && s.ends_with('&')
+        if i + 1 < t.extra.len() && t.extra[i + 1].is_rgb_color() && t.extra[i].text.ends_with('&')
         {
-            s.pop();
+            t.extra[i].text.pop();
             changed = true;
         }
         if strip_amp_before_rgb(&mut t.extra[i]) {
@@ -113,8 +189,8 @@ fn strip_amp_before_rgb(t: &mut Text) -> bool {
     changed
 }
 
-fn force_non_italic(t: &mut Text) {
-    t.style.italic = Some(false);
+fn force_non_italic(t: &mut JsonText) {
+    t.italic = Some(false);
     for child in &mut t.extra {
         force_non_italic(child);
     }
@@ -148,7 +224,7 @@ impl AnvilPerms {
     }
 
     fn resolve(uid: &str, require_permissions: bool) -> Self {
-        if !require_permissions || server::get_player_info(uid).is_some_and(|p| p.op) {
+        if !require_permissions || player::has_permission(uid, "anvilcolors.*") {
             return Self::allow_all();
         }
         let all_colors = player::has_permission(uid, "anvilcolors.color.*");
@@ -175,34 +251,39 @@ impl AnvilPerms {
     }
 }
 
-fn default_style(mode: ItalicsMode) -> Style {
+fn default_style(mode: ItalicsMode) -> RunStyle {
     match mode {
-        ItalicsMode::Force => Style {
+        ItalicsMode::Force => RunStyle {
             italic: Some(true),
-            ..Style::default()
+            ..RunStyle::default()
         },
-        ItalicsMode::Remove => Style {
+        ItalicsMode::Remove => RunStyle {
             italic: Some(false),
-            ..Style::default()
+            ..RunStyle::default()
         },
-        ItalicsMode::None => Style::default(),
+        ItalicsMode::None => RunStyle::default(),
     }
 }
 
-/// Translate `&` / hex color codes in an anvil rename string into a styled [`Text`].
+/// Translate `&` / hex color codes in an anvil rename string into a styled [`JsonText`].
 /// Returns `(styled_text, changed)`.
-fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Text, bool) {
-    let mut nodes: Vec<Text> = Vec::new();
+fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (JsonText, bool) {
+    let mut nodes: Vec<JsonText> = Vec::new();
     let mut style = default_style(mode);
     let mut run_start = 0usize;
     let mut i = 0usize;
     let mut changed = false;
 
-    let flush = |nodes: &mut Vec<Text>, s: &str, st: &Style| {
+    let flush = |nodes: &mut Vec<JsonText>, s: &str, st: &RunStyle| {
         if !s.is_empty() {
-            nodes.push(Text {
-                content: TextContent::Text(s.to_string()),
-                style: st.clone(),
+            nodes.push(JsonText {
+                text: s.to_string(),
+                color: st.color.clone(),
+                bold: st.bold,
+                italic: st.italic,
+                underlined: st.underlined,
+                strikethrough: st.strikethrough,
+                obfuscated: st.obfuscated,
                 extra: Vec::new(),
             });
         }
@@ -225,11 +306,10 @@ fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Tex
                 let hex_bytes = [b[3], b[5], b[7], b[9], b[11], b[13]];
                 if hex_bytes.iter().all(u8::is_ascii_hexdigit)
                     && let Ok(s) = std::str::from_utf8(&hex_bytes)
-                    && let Ok(rgb) = u32::from_str_radix(s, 16)
                 {
                     flush(&mut nodes, &input[run_start..i], &style);
                     style = default_style(mode);
-                    style.color = Some(TextColor::Rgb(rgb));
+                    style.color = Some(format!("#{}", s.to_ascii_lowercase()));
                     i += 14;
                     run_start = i;
                     changed = true;
@@ -249,11 +329,10 @@ fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Tex
             };
             if let Some((span, hex)) = hex_span
                 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                && let Ok(rgb) = u32::from_str_radix(hex, 16)
             {
                 flush(&mut nodes, &input[run_start..i], &style);
                 style = default_style(mode);
-                style.color = Some(TextColor::Rgb(rgb));
+                style.color = Some(format!("#{}", hex.to_ascii_lowercase()));
                 i += span;
                 run_start = i;
                 changed = true;
@@ -270,8 +349,7 @@ fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Tex
                     if perms.colors[idx] {
                         flush(&mut nodes, &input[run_start..i], &style);
                         style = default_style(mode);
-                        let (name, val) = LEGACY_COLORS[idx];
-                        style.color = Some(TextColor::Named(name, val));
+                        style.color = Some(LEGACY_COLOR_NAMES[idx].to_string());
                         true
                     } else {
                         false
@@ -329,9 +407,15 @@ fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Tex
     let text = if nodes.len() == 1 {
         nodes.pop().unwrap()
     } else {
-        Text {
-            content: TextContent::Text(String::new()),
-            style: default_style(mode),
+        let base = default_style(mode);
+        JsonText {
+            text: String::new(),
+            color: base.color,
+            bold: base.bold,
+            italic: base.italic,
+            underlined: base.underlined,
+            strikethrough: base.strikethrough,
+            obfuscated: base.obfuscated,
             extra: nodes,
         }
     };
@@ -370,54 +454,38 @@ impl Guest for AnvilColorsPlugin {
         if raw_result.is_empty() {
             return event;
         }
-        let mut slice = raw_result.as_slice();
-        let Ok(mut stack) = ItemStack::decode(&mut slice) else {
+        let Some(name_json) = item_meta::get_item_name(raw_result) else {
             return event;
         };
-        let custom_name = stack.patch.added().iter().find_map(|(id, dc)| {
-            if *id == comp::CUSTOM_NAME
-                && let DataComponent::Component(t) = dc
-            {
-                Some(t.as_ref())
-            } else {
-                None
-            }
-        });
-        let Some(name_text) = custom_name else {
+        let Ok(name_text) = serde_json::from_str::<JsonText>(&name_json) else {
             return event;
         };
         let (req_perms, mode) = {
             let cfg = CONFIG.lock();
             (cfg.require_permissions, cfg.italics_mode())
         };
-        if !name_text.style.is_empty() || !name_text.extra.is_empty() {
-            let mut patched = name_text.clone();
+        if name_text.has_style() || !name_text.extra.is_empty() {
+            let mut patched = name_text;
             let mut changed = strip_amp_before_rgb(&mut patched);
             if mode == ItalicsMode::Remove {
                 force_non_italic(&mut patched);
                 changed = true;
             }
-            if changed {
-                stack.patch.custom_name(patched);
-                let mut out = Vec::with_capacity(raw_result.len() + 32);
-                stack.encode(&mut out);
-                ev.result = Some(out);
+            if changed && let Ok(out_json) = serde_json::to_string(&patched) {
+                ev.result = Some(inventory::set_item_name(raw_result, &out_json));
             }
             return event;
         }
         let mut raw_name = String::new();
-        plain_text(name_text, &mut raw_name);
+        plain_text(&name_text, &mut raw_name);
 
         if !raw_name.contains('&') && !raw_name.contains('#') && mode != ItalicsMode::Remove {
             return event;
         }
         let perms = AnvilPerms::resolve(&ev.player, req_perms);
         let (styled, changed) = format_anvil_name(&raw_name, &perms, mode);
-        if changed {
-            stack.patch.custom_name(styled);
-            let mut out = Vec::with_capacity(raw_result.len() + 32);
-            stack.encode(&mut out);
-            ev.result = Some(out);
+        if changed && let Ok(out_json) = serde_json::to_string(&styled) {
+            ev.result = Some(inventory::set_item_name(raw_result, &out_json));
         }
         event
     }
@@ -481,14 +549,14 @@ mod tests {
         let perms = AnvilPerms::allow_all();
         let (t, changed) = format_anvil_name("&c&lExcalibur", &perms, ItalicsMode::Force);
         assert!(changed);
-        assert_eq!(t.style.color, TextColor::named("red"));
-        assert_eq!(t.style.bold, Some(true));
-        assert_eq!(t.style.italic, Some(true));
+        assert_eq!(t.color.as_deref(), Some("red"));
+        assert_eq!(t.bold, Some(true));
+        assert_eq!(t.italic, Some(true));
 
         let (t2, changed2) = format_anvil_name("#FF8800Solar Blade", &perms, ItalicsMode::Remove);
         assert!(changed2);
-        assert_eq!(t2.style.color, Some(TextColor::Rgb(0xFF8800)));
-        assert_eq!(t2.style.italic, Some(false));
+        assert_eq!(t2.color.as_deref(), Some("#ff8800"));
+        assert_eq!(t2.italic, Some(false));
 
         // Denied hex stays literal text.
         let mut no_hex = AnvilPerms::allow_all();
@@ -498,5 +566,20 @@ mod tests {
         let mut s = String::new();
         plain_text(&t3, &mut s);
         assert_eq!(s, "#FF8800Plain");
+    }
+
+    #[test]
+    fn strips_amp_before_host_rgb_run() {
+        let mut t = JsonText {
+            text: "Hello &".into(),
+            extra: vec![JsonText {
+                text: "World".into(),
+                color: Some("#ff00aa".into()),
+                ..JsonText::default()
+            }],
+            ..JsonText::default()
+        };
+        assert!(strip_amp_before_rgb(&mut t));
+        assert_eq!(t.text, "Hello ");
     }
 }
