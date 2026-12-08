@@ -2,7 +2,7 @@
 
 Independent Rust/WASM anvil formatting plugin for BeichenMC with `/anvilcolors`-compatible permissions and YAML config (`&` and hex color formatting for anvil renames).
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 
