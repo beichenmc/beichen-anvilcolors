@@ -69,10 +69,13 @@ impl Default for Config {
 
 impl Config {
     fn italics_mode(&self) -> ItalicsMode {
-        match self.italics.trim().to_ascii_lowercase().as_str() {
-            "remove" => ItalicsMode::Remove,
-            "none" => ItalicsMode::None,
-            _ => ItalicsMode::Force,
+        let trimmed = self.italics.trim();
+        if trimmed.eq_ignore_ascii_case("remove") {
+            ItalicsMode::Remove
+        } else if trimmed.eq_ignore_ascii_case("none") {
+            ItalicsMode::None
+        } else {
+            ItalicsMode::Force
         }
     }
 }
@@ -191,6 +194,25 @@ struct AnvilPerms {
     reset: bool,
 }
 
+const COLOR_PERM_NODES: [&str; 16] = [
+    "anvilcolors.color.0",
+    "anvilcolors.color.1",
+    "anvilcolors.color.2",
+    "anvilcolors.color.3",
+    "anvilcolors.color.4",
+    "anvilcolors.color.5",
+    "anvilcolors.color.6",
+    "anvilcolors.color.7",
+    "anvilcolors.color.8",
+    "anvilcolors.color.9",
+    "anvilcolors.color.a",
+    "anvilcolors.color.b",
+    "anvilcolors.color.c",
+    "anvilcolors.color.d",
+    "anvilcolors.color.e",
+    "anvilcolors.color.f",
+];
+
 impl AnvilPerms {
     fn allow_all() -> Self {
         Self {
@@ -205,19 +227,29 @@ impl AnvilPerms {
         }
     }
 
+    fn deny_all() -> Self {
+        Self {
+            colors: [false; 16],
+            hex: false,
+            bold: false,
+            italic: false,
+            underlined: false,
+            strikethrough: false,
+            obfuscated: false,
+            reset: false,
+        }
+    }
+
     fn resolve(uid: &str, require_permissions: bool) -> Self {
         if !require_permissions || player::has_permission(uid, "anvilcolors.*") {
             return Self::allow_all();
         }
         let all_colors = player::has_permission(uid, "anvilcolors.color.*");
         let all_formats = player::has_permission(uid, "anvilcolors.format.*");
-        const HEX_CHARS: [char; 16] = [
-            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-        ];
         let mut colors = [all_colors; 16];
         if !all_colors {
-            for (i, ch) in HEX_CHARS.iter().enumerate() {
-                colors[i] = player::has_permission(uid, &format!("anvilcolors.color.{ch}"));
+            for (i, node) in COLOR_PERM_NODES.iter().enumerate() {
+                colors[i] = player::has_permission(uid, node);
             }
         }
         Self {
@@ -465,10 +497,15 @@ impl Guest for AnvilColorsPlugin {
         if raw_name.is_empty() {
             return event;
         }
-        if !raw_name.contains('&') && !raw_name.contains('#') && mode != ItalicsMode::Remove {
+        let has_codes = raw_name.contains('&') || raw_name.contains('#');
+        if !has_codes && mode != ItalicsMode::Remove {
             return event;
         }
-        let perms = AnvilPerms::resolve(&ev.player, req_perms);
+        let perms = if has_codes {
+            AnvilPerms::resolve(&ev.player, req_perms)
+        } else {
+            AnvilPerms::deny_all()
+        };
         let (styled, changed) = format_anvil_name(&raw_name, &perms, mode);
         if changed && let Ok(out_json) = serde_json::to_string(&styled) {
             ev.result = Some(inventory::set_item_name(raw_result, &out_json));
