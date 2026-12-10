@@ -303,14 +303,15 @@ fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Jso
         // 2. `&#RRGGBB` (8 bytes) or bare `#RRGGBB` (7 bytes)
         if perms.hex {
             let hex_span = if rest.starts_with("&#") && rest.len() >= 8 {
-                Some((8, &rest[2..8]))
+                Some((8, &rest.as_bytes()[2..8]))
             } else if rest.starts_with('#') && rest.len() >= 7 {
-                Some((7, &rest[1..7]))
+                Some((7, &rest.as_bytes()[1..7]))
             } else {
                 None
             };
-            if let Some((span, hex)) = hex_span
-                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            if let Some((span, hex_bytes)) = hex_span
+                && hex_bytes.iter().all(u8::is_ascii_hexdigit)
+                && let Ok(hex) = std::str::from_utf8(hex_bytes)
             {
                 flush(&mut nodes, &input[run_start..i], &style);
                 style = default_style(mode);
@@ -382,7 +383,7 @@ fn format_anvil_name(input: &str, perms: &AnvilPerms, mode: ItalicsMode) -> (Jso
 
     flush(&mut nodes, &input[run_start..], &style);
 
-    if mode == ItalicsMode::Remove {
+    if mode == ItalicsMode::Remove && !input.is_empty() {
         changed = true;
     }
 
@@ -461,6 +462,9 @@ impl Guest for AnvilColorsPlugin {
         let mut raw_name = String::new();
         plain_text(&name_text, &mut raw_name);
 
+        if raw_name.is_empty() {
+            return event;
+        }
         if !raw_name.contains('&') && !raw_name.contains('#') && mode != ItalicsMode::Remove {
             return event;
         }
@@ -563,5 +567,35 @@ mod tests {
         };
         assert!(strip_amp_before_rgb(&mut t));
         assert_eq!(t.text, "Hello ");
+    }
+
+    #[test]
+    fn multibyte_utf8_after_hash_does_not_panic() {
+        let perms = AnvilPerms::allow_all();
+        for input in ["#日本語テスト", "&#日本語テスト", "#🎉🎉🎉", "&#ééééé"] {
+            let (t, changed) = format_anvil_name(input, &perms, ItalicsMode::Force);
+            assert!(!changed, "input={input}");
+            let mut out = String::new();
+            plain_text(&t, &mut out);
+            assert_eq!(out, input);
+        }
+    }
+
+    #[test]
+    fn spigot_hex_and_reset_and_empty_remove_mode() {
+        let perms = AnvilPerms::allow_all();
+        let (t, changed) = format_anvil_name("&x&F&F&0&0&A&A&lBlade&r Plain", &perms, ItalicsMode::None);
+        assert!(changed);
+        assert_eq!(t.extra.len(), 2);
+        assert_eq!(t.extra[0].text, "Blade");
+        assert_eq!(t.extra[0].color.as_deref(), Some("#ff00aa"));
+        assert_eq!(t.extra[0].bold, Some(true));
+        assert_eq!(t.extra[0].italic, None);
+        assert_eq!(t.extra[1].text, " Plain");
+        assert_eq!(t.extra[1].color, None);
+        assert_eq!(t.extra[1].bold, None);
+
+        let (_empty, changed_empty) = format_anvil_name("", &perms, ItalicsMode::Remove);
+        assert!(!changed_empty);
     }
 }
