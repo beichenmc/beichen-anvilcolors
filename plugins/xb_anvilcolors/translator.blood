@@ -1,0 +1,434 @@
+/// Pure-Blood Minecraft anvil rename color and formatting translator.
+///
+/// Translates `&0..&9`, `&a..&f`, `&k..&o`, `&r`, `&#RRGGBB`, `#RRGGBB`, and
+/// `&x&R&R&G&G&B&B` sequences into Minecraft `§` formatting codes while
+/// enforcing permission policy flags, italics mode, and safe anvil rename caps.
+namespace xb_anvilcolors
+
+pub const MAX_VISIBLE_CHARS: u64 = 50u64
+pub const MAX_ENCODED_BYTES: u64 = 256u64
+pub const DEFAULT_MIN_OP_LEVEL: u8 = 2u8
+
+priv const BYTE_AMP: u8 = 0x26u8
+priv const BYTE_HASH: u8 = 0x23u8
+priv const BYTE_ZERO: u8 = 0x30u8
+priv const BYTE_NINE: u8 = 0x39u8
+priv const BYTE_UPPER_A: u8 = 0x41u8
+priv const BYTE_UPPER_F: u8 = 0x46u8
+priv const BYTE_UPPER_Z: u8 = 0x5Au8
+priv const BYTE_LOWER_A: u8 = 0x61u8
+priv const BYTE_LOWER_F: u8 = 0x66u8
+priv const BYTE_LOWER_K: u8 = 0x6Bu8
+priv const BYTE_LOWER_O: u8 = 0x6Fu8
+priv const BYTE_LOWER_R: u8 = 0x72u8
+priv const BYTE_LOWER_X: u8 = 0x78u8
+priv const BYTE_SECT_LEAD: u8 = 0xC2u8
+priv const BYTE_SECT_TRAIL: u8 = 0xA7u8
+
+priv const SECTION_SEQ_BYTES: u64 = 3u64
+priv const BUNGEE_HEX_OUT_BYTES: u64 = 21u64
+priv const HASH_HEX_IN_BYTES: u64 = 7u64
+priv const AMP_HASH_HEX_IN_BYTES: u64 = 8u64
+priv const BUNGEE_HEX_IN_BYTES: u64 = 14u64
+
+/// Controls how default Minecraft anvil italics are handled for formatted renames.
+@derive(Copy, Eq, Show)
+pub enum ItalicsMode {
+    Force
+    Remove
+    None
+}
+
+/// Permission flags controlling which formatting sequences may be translated.
+@derive(Copy, Eq, Show)
+pub struct AnvilPermPolicy {
+    pub allow_color: bool,
+    pub allow_hex: bool,
+    pub allow_format: bool,
+}
+
+pub fn AnvilPermPolicy.all() -> AnvilPermPolicy {
+    AnvilPermPolicy {
+        allow_color: true,
+        allow_hex: true,
+        allow_format: true,
+    }
+}
+
+pub fn AnvilPermPolicy.none() -> AnvilPermPolicy {
+    AnvilPermPolicy {
+        allow_color: false,
+        allow_hex: false,
+        allow_format: false,
+    }
+}
+
+pub fn AnvilPermPolicy.from_op_level(op_level: u8, min_op_level: u8) -> AnvilPermPolicy {
+    if op_level >= min_op_level {
+        AnvilPermPolicy.all()
+    } else {
+        AnvilPermPolicy.none()
+    }
+}
+
+pub fn parse_italics_mode(raw: str) -> Option<ItalicsMode> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = ascii_lower(trimmed)
+    if lower == "force" {
+        .Some(.Force)
+    } else if lower == "remove" {
+        .Some(.Remove)
+    } else if lower == "none" {
+        .Some(.None)
+    } else {
+        .None
+    }
+}
+
+pub fn italics_mode_label(mode: ItalicsMode) -> str {
+    match mode {
+        .Force => "force"
+        .Remove => "remove"
+        .None => "none"
+    }
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(to_lower_ascii(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= BYTE_ZERO && b <= BYTE_NINE)
+        || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_F)
+        || (b >= BYTE_LOWER_A && b <= BYTE_LOWER_F)
+}
+
+priv fn is_legacy_color(lower: u8) -> bool {
+    (lower >= BYTE_ZERO && lower <= BYTE_NINE) || (lower >= BYTE_LOWER_A && lower <= BYTE_LOWER_F)
+}
+
+priv fn is_legacy_format(lower: u8) -> bool {
+    (lower >= BYTE_LOWER_K && lower <= BYTE_LOWER_O) || lower == BYTE_LOWER_R
+}
+
+priv fn is_bungee_hex_at(s: str, at: u64) -> bool {
+    if at + BUNGEE_HEX_IN_BYTES > s.len() {
+        return false
+    }
+    if s.byte(at) != BYTE_AMP || to_lower_ascii(s.byte(at + 1u64)) != BYTE_LOWER_X {
+        return false
+    }
+    for k in 0u64..6u64 {
+        let pos = at + 2u64 + k * 2u64
+        if s.byte(pos) != BYTE_AMP || !is_hex_digit(s.byte(pos + 1u64)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_amp_hash_hex_at(s: str, at: u64) -> bool {
+    if at + AMP_HASH_HEX_IN_BYTES > s.len() {
+        return false
+    }
+    if s.byte(at) != BYTE_AMP || s.byte(at + 1u64) != BYTE_HASH {
+        return false
+    }
+    for k in 0u64..6u64 {
+        if !is_hex_digit(s.byte(at + 2u64 + k)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hash_hex_at(s: str, at: u64) -> bool {
+    if at + HASH_HEX_IN_BYTES > s.len() {
+        return false
+    }
+    if s.byte(at) != BYTE_HASH {
+        return false
+    }
+    for k in 0u64..6u64 {
+        if !is_hex_digit(s.byte(at + 1u64 + k)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_section_code_at(s: str, at: u64) -> bool {
+    if at + SECTION_SEQ_BYTES > s.len() {
+        return false
+    }
+    if s.byte(at) != BYTE_SECT_LEAD || s.byte(at + 1u64) != BYTE_SECT_TRAIL {
+        return false
+    }
+    let code = to_lower_ascii(s.byte(at + 2u64))
+    is_legacy_color(code) || is_legacy_format(code) || code == BYTE_LOWER_X
+}
+
+priv fn starts_with_section_r(bytes: [u8]) -> bool {
+    bytes.len() >= SECTION_SEQ_BYTES
+        && bytes[0] == BYTE_SECT_LEAD
+        && bytes[1] == BYTE_SECT_TRAIL
+        && to_lower_ascii(bytes[2]) == BYTE_LOWER_R
+}
+
+priv fn next_is_italic_code(s: str, at: u64, allow_format: bool) -> bool {
+    if allow_format && at + 2u64 <= s.len() {
+        if s.byte(at) == BYTE_AMP && to_lower_ascii(s.byte(at + 1u64)) == BYTE_LOWER_O {
+            return true
+        }
+    }
+    if at + SECTION_SEQ_BYTES <= s.len() {
+        if s.byte(at) == BYTE_SECT_LEAD
+            && s.byte(at + 1u64) == BYTE_SECT_TRAIL
+            && to_lower_ascii(s.byte(at + 2u64)) == BYTE_LOWER_O
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80u8 {
+        1u64
+    } else if (lead & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (lead & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        1u64
+    }
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, code: u8) {
+    out.push_byte(BYTE_SECT_LEAD)
+    out.push_byte(BYTE_SECT_TRAIL)
+    out.push_byte(code)
+}
+
+priv fn push_bungee_hex(mut out: std.bytes.Bytes, src: str, hex_start: u64, stride: u64) {
+    push_section(mut out, BYTE_LOWER_X)
+    for k in 0u64..6u64 {
+        push_section(mut out, to_lower_ascii(src.byte(hex_start + k * stride)))
+    }
+}
+
+priv fn push_raw_ascii_bounded(
+    mut out: std.bytes.Bytes,
+    src: str,
+    start: u64,
+    count: u64,
+    mut visible: u64,
+) -> u64 {
+    for k in 0u64..count {
+        if visible >= MAX_VISIBLE_CHARS || out.len() >= MAX_ENCODED_BYTES {
+            return visible
+        }
+        out.push_byte(src.byte(start + k))
+        visible += 1u64
+    }
+    visible
+}
+
+priv fn maybe_push_force_italic(
+    mut out: std.bytes.Bytes,
+    mode: ItalicsMode,
+    src: str,
+    next_at: u64,
+    allow_format: bool,
+) {
+    if mode is .Force && !next_is_italic_code(src, next_at, allow_format) {
+        if out.len() + SECTION_SEQ_BYTES <= MAX_ENCODED_BYTES {
+            push_section(mut out, BYTE_LOWER_O)
+        }
+    }
+}
+
+/// Counts visible Unicode characters in a formatted MC string (excluding `§<code>` pairs).
+pub fn count_visible_chars(formatted: str) -> u64 {
+    let n = formatted.len()
+    let i: u64 = 0u64
+    let visible: u64 = 0u64
+    while i < n {
+        if is_section_code_at(formatted, i) {
+            i += SECTION_SEQ_BYTES
+        } else {
+            let step = utf8_seq_len(formatted.byte(i))
+            let clamped = if i + step <= n { step } else { n - i }
+            i += clamped
+            visible += 1u64
+        }
+    }
+    visible
+}
+
+/// Translates legacy `&`, `&#RRGGBB`, `#RRGGBB`, and `&x&R&R&G&G&B&B` sequences
+/// in `input` to Minecraft `§` formatting under `policy` and `mode`.
+pub fn translate_anvil_name(input: str, mode: ItalicsMode, policy: AnvilPermPolicy) -> str {
+    let n = input.len()
+    if n == 0u64 {
+        return ""
+    }
+
+    let cap = if n + 16u64 < MAX_ENCODED_BYTES { n + 16u64 } else { MAX_ENCODED_BYTES }
+    let body = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = 0u64
+    let visible: u64 = 0u64
+    let has_formatting = false
+
+    while i < n && visible < MAX_VISIBLE_CHARS && body.len() < MAX_ENCODED_BYTES {
+        // 1. Bungee hex: &x&R&R&G&G&B&B
+        if is_bungee_hex_at(input, i) {
+            if policy.allow_hex {
+                if body.len() + BUNGEE_HEX_OUT_BYTES <= MAX_ENCODED_BYTES {
+                    push_bungee_hex(mut body, input, i + 3u64, 2u64)
+                    has_formatting = true
+                    maybe_push_force_italic(mut body, mode, input, i + BUNGEE_HEX_IN_BYTES, policy.allow_format)
+                } else {
+                    break
+                }
+            } else {
+                visible = push_raw_ascii_bounded(mut body, input, i, BUNGEE_HEX_IN_BYTES, mut visible)
+            }
+            i += BUNGEE_HEX_IN_BYTES
+            continue
+        }
+
+        // 2. Ampersand hash hex: &#RRGGBB
+        if is_amp_hash_hex_at(input, i) {
+            if policy.allow_hex {
+                if body.len() + BUNGEE_HEX_OUT_BYTES <= MAX_ENCODED_BYTES {
+                    push_bungee_hex(mut body, input, i + 2u64, 1u64)
+                    has_formatting = true
+                    maybe_push_force_italic(mut body, mode, input, i + AMP_HASH_HEX_IN_BYTES, policy.allow_format)
+                } else {
+                    break
+                }
+            } else {
+                visible = push_raw_ascii_bounded(mut body, input, i, AMP_HASH_HEX_IN_BYTES, mut visible)
+            }
+            i += AMP_HASH_HEX_IN_BYTES
+            continue
+        }
+
+        // 3. Bare hash hex: #RRGGBB
+        if is_hash_hex_at(input, i) {
+            if policy.allow_hex {
+                if body.len() + BUNGEE_HEX_OUT_BYTES <= MAX_ENCODED_BYTES {
+                    push_bungee_hex(mut body, input, i + 1u64, 1u64)
+                    has_formatting = true
+                    maybe_push_force_italic(mut body, mode, input, i + HASH_HEX_IN_BYTES, policy.allow_format)
+                } else {
+                    break
+                }
+            } else {
+                visible = push_raw_ascii_bounded(mut body, input, i, HASH_HEX_IN_BYTES, mut visible)
+            }
+            i += HASH_HEX_IN_BYTES
+            continue
+        }
+
+        // 4. Legacy ampersand codes: &0..&9, &a..&f, &k..&o, &r
+        if input.byte(i) == BYTE_AMP && i + 1u64 < n {
+            let lower = to_lower_ascii(input.byte(i + 1u64))
+            if is_legacy_color(lower) {
+                if policy.allow_color {
+                    if body.len() + SECTION_SEQ_BYTES <= MAX_ENCODED_BYTES {
+                        push_section(mut body, lower)
+                        has_formatting = true
+                        maybe_push_force_italic(mut body, mode, input, i + 2u64, policy.allow_format)
+                    } else {
+                        break
+                    }
+                } else {
+                    visible = push_raw_ascii_bounded(mut body, input, i, 2u64, mut visible)
+                }
+                i += 2u64
+                continue
+            }
+            if is_legacy_format(lower) {
+                if policy.allow_format {
+                    if body.len() + SECTION_SEQ_BYTES <= MAX_ENCODED_BYTES {
+                        push_section(mut body, lower)
+                        has_formatting = true
+                        if lower == BYTE_LOWER_R {
+                            maybe_push_force_italic(mut body, mode, input, i + 2u64, policy.allow_format)
+                        }
+                    } else {
+                        break
+                    }
+                } else {
+                    visible = push_raw_ascii_bounded(mut body, input, i, 2u64, mut visible)
+                }
+                i += 2u64
+                continue
+            }
+        }
+
+        // 5. Already-encoded §<code> sequences count as zero visible chars; strip if policy denies them.
+        if is_section_code_at(input, i) {
+            let code = to_lower_ascii(input.byte(i + 2u64))
+            let allowed = if code == BYTE_LOWER_X {
+                policy.allow_hex
+            } else if is_legacy_color(code) {
+                policy.allow_color
+            } else {
+                policy.allow_format
+            }
+            if allowed {
+                if body.len() + SECTION_SEQ_BYTES <= MAX_ENCODED_BYTES {
+                    push_section(mut body, code)
+                    has_formatting = true
+                } else {
+                    break
+                }
+            }
+            i += SECTION_SEQ_BYTES
+            continue
+        }
+
+        // 6. Regular UTF-8 codepoint (counts as 1 visible char)
+        let step = utf8_seq_len(input.byte(i))
+        let clamped = if i + step <= n { step } else { n - i }
+        if body.len() + clamped > MAX_ENCODED_BYTES {
+            break
+        }
+        for k in 0u64..clamped {
+            body.push_byte(input.byte(i + k))
+        }
+        i += clamped
+        visible += 1u64
+    }
+
+    if mode is .Remove && has_formatting && !starts_with_section_r(body.view_of()) {
+        if body.len() + SECTION_SEQ_BYTES <= MAX_ENCODED_BYTES {
+            let out = std.bytes.Bytes.with_capacity(body.len() + SECTION_SEQ_BYTES)
+            push_section(mut out, BYTE_LOWER_R)
+            out.push_bytes(body.view_of())
+            return out.into_str_lossy()
+        }
+    }
+
+    body.into_str_lossy()
+}

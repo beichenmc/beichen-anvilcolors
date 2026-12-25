@@ -1,0 +1,196 @@
+/// Tier-B live-reloadable AnvilColors plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings persisted into `HotPluginContext` or returned via `reply_text`
+/// are heap-copied with `xb_api.own_str(...)` so `dlclose` never leaves dangling
+/// pointers into an unloaded `.so` image.
+namespace xb_anvilcolors
+
+pub const PLUGIN_VERSION_LABEL: str = "1.0.0-alpha.1"
+pub const KV_ITALICS_KEY: str = "italics"
+pub const KV_MIN_OP_KEY: str = "min_op"
+pub const KV_ALLOW_COLOR_KEY: str = "allow_color"
+pub const KV_ALLOW_HEX_KEY: str = "allow_hex"
+pub const KV_ALLOW_FORMAT_KEY: str = "allow_format"
+pub const COUNTER_RENAMES: str = "renames_translated"
+pub const COUNTER_RELOADS: str = "config_reloads"
+
+priv const CMD_PREFIX: str = "anvilcolors"
+priv const CMD_PREFIX_SPACE: str = "anvilcolors "
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn read_italics_mode(ctx: xb_api.HotPluginContext) -> ItalicsMode {
+    if ctx.kv.get_view(KV_ITALICS_KEY) is .Some(raw) {
+        if parse_italics_mode(raw) is .Some(mode) {
+            return mode
+        }
+    }
+    .Remove
+}
+
+priv fn read_min_op(ctx: xb_api.HotPluginContext) -> u8 {
+    if ctx.kv.get_view(KV_MIN_OP_KEY) is .Some(raw) {
+        let parsed = std.num.parse_u64(raw.trim()) catch {
+            Malformed { .. } => DEFAULT_MIN_OP_LEVEL.to_u64(),
+            std.Overflow { .. } => DEFAULT_MIN_OP_LEVEL.to_u64(),
+        }
+        if parsed <= 4u64 {
+            return parsed.to_u8()
+        }
+    }
+    DEFAULT_MIN_OP_LEVEL
+}
+
+priv fn resolve_flag_override(ctx: xb_api.HotPluginContext, key: str, fallback: bool) -> bool {
+    if ctx.kv.get_view(key) is .Some(raw) {
+        let val = raw.trim()
+        if val == "true" || val == "1" {
+            return true
+        }
+        if val == "false" || val == "0" {
+            return false
+        }
+    }
+    fallback
+}
+
+priv fn resolve_perm_policy(ctx: xb_api.HotPluginContext) -> AnvilPermPolicy {
+    let min_op = read_min_op(ctx)
+    let base = ctx.actor_op_level >= min_op
+    AnvilPermPolicy {
+        allow_color: resolve_flag_override(ctx, KV_ALLOW_COLOR_KEY, base),
+        allow_hex: resolve_flag_override(ctx, KV_ALLOW_HEX_KEY, base),
+        allow_format: resolve_flag_override(ctx, KV_ALLOW_FORMAT_KEY, base),
+    }
+}
+
+priv fn ensure_default_config(mut ctx: xb_api.HotPluginContext) {
+    let mode = read_italics_mode(ctx)
+    ctx.kv.insert(xb_api.own_str(KV_ITALICS_KEY), xb_api.own_str(italics_mode_label(mode)))
+    let min_op = read_min_op(ctx)
+    ctx.kv.insert(xb_api.own_str(KV_MIN_OP_KEY), xb_api.own_str("${min_op}"))
+}
+
+priv fn bump_counter(mut ctx: xb_api.HotPluginContext, key: str) {
+    let prev = ctx.counters.lookup(key) ?? 0i64
+    ctx.counters.insert(xb_api.own_str(key), prev + 1i64)
+}
+
+priv fn handle_anvil_command(mut ctx: xb_api.HotPluginContext, raw_cmd: str) -> i32 {
+    let trimmed = raw_cmd.trim()
+    let cmd = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if cmd != CMD_PREFIX && !cmd.starts_with(CMD_PREFIX_SPACE) {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    let min_op = read_min_op(ctx)
+    ctx.handled_command = true
+    if ctx.actor_op_level < min_op {
+        ctx.reply_text = xb_api.own_str("§c[AnvilColors] Permission denied (requires op >= ${min_op}).")
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    let rest = if cmd.len() > CMD_PREFIX.len() {
+        cmd[CMD_PREFIX.len()..cmd.len()].trim()
+    } else {
+        ""
+    }
+
+    if rest.is_empty() || rest == "status" {
+        let mode_label = italics_mode_label(read_italics_mode(ctx))
+        let translated = ctx.counters.lookup(COUNTER_RENAMES) ?? 0i64
+        let reloads = ctx.counters.lookup(COUNTER_RELOADS) ?? 0i64
+        ctx.reply_text = xb_api.own_str("§a[AnvilColors v${PLUGIN_VERSION_LABEL}] italics=${mode_label} min_op=${min_op} translated=${translated} reloads=${reloads}")
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if rest == "reload" {
+        ensure_default_config(mut ctx)
+        bump_counter(mut ctx, COUNTER_RELOADS)
+        let mode_label = italics_mode_label(read_italics_mode(ctx))
+        let persisted_op = read_min_op(ctx)
+        ctx.reply_text = xb_api.own_str("§a[AnvilColors] Config reloaded (italics=${mode_label}, min_op=${persisted_op}).")
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if rest == "italics" || rest.starts_with("italics ") {
+        let arg = if rest.len() > 7u64 {
+            rest[7..rest.len()].trim()
+        } else {
+            ""
+        }
+        if parse_italics_mode(arg) is .Some(new_mode) {
+            let label = italics_mode_label(new_mode)
+            ctx.kv.insert(xb_api.own_str(KV_ITALICS_KEY), xb_api.own_str(label))
+            ctx.reply_text = xb_api.own_str("§a[AnvilColors] Italics mode set to ${label}.")
+        } else {
+            ctx.reply_text = xb_api.own_str("§cUsage: /anvilcolors italics <force|remove|none>")
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    ctx.reply_text = xb_api.own_str("§cUsage: /anvilcolors [reload|italics <force|remove|none>|status]")
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and unit/fuzz tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ensure_default_config(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_default_config(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RENAME {
+        let mode = read_italics_mode(ctx)
+        let policy = resolve_perm_policy(ctx)
+        let result = translate_anvil_name(ctx.text_arg, mode, policy)
+        if result != ctx.text_arg {
+            bump_counter(mut ctx, COUNTER_RENAMES)
+        }
+        ctx.reply_text = xb_api.own_str(result)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_anvil_command(mut ctx, ctx.text_arg)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

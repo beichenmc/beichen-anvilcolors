@@ -1,22 +1,31 @@
-# beichen-anvilcolors
+# Beichen AnvilColors
 
-Independent Rust/WASM anvil formatting plugin for BeichenMC with `/anvilcolors`-compatible permissions and YAML config (`&` and hex color formatting for anvil renames).
+Native Blood plugin for BeichenMC that translates color, hex, and formatting codes during anvil item renames.
 
-Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+**v1.0.0-alpha.1 · BeichenMC v1.0.0-alpha.1 · Linux x86_64 · MIT**
 
-## Build
+Translates `&0`-`&f`, `&k`-`&o`, `&r`, `&#RRGGBB`, `#RRGGBB`, and `&x&R&R&G&G&B&B` codes into Minecraft formatting codes on anvil renames with configurable permission flags and italics modes.
 
-```bash
-rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2
+Commands: `/anvilcolors [reload|italics <force|remove|none>|status]`.
+
+Native package: `xb_anvilcolors` (live-reloadable, `caps: []`).
+
+## Install
+
+Download `xb_anvilcolors.so` and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichen-anvilcolors/releases/tag/v1.0.0-alpha.1). Run `sha256sum -c SHA256SUMS` in the download directory. With the server stopped, copy the verified libraries into `plugins/` and start BeichenMC with `--plugin-dir ./plugins`. Replace files with the same names rather than loading duplicate copies.
+
+Native plugins run in the server process. Only load trusted code. Back up your data and test in a separate server directory before migrating; this alpha does not guarantee feature or data compatibility with [Rust/WASM v0.5](https://github.com/beichenmc/beichen-anvilcolors/tree/rust-v0.5).
+
+## Build and test
+
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16+ and GNU binutils. From the repository root:
+
+```sh
+./build.sh
 ```
 
-Output component: `target/wasm32-wasip2/release/anvilcolors.wasm`
+This checks and tests the workspace, then writes the native libraries and checksums to `dist/`. The [BeichenMC SDK snapshot](https://github.com/beichenmc/beichenmc/tree/e2c9d90a37ef1d018fd225722fb59e318aa90fee/pkg/xb_api) is included in `vendor/` with `xb_math`. No engine checkout or Rust toolchain is required.
 
 ## Interoperability Notice
 
-This is an independent Rust implementation built for BeichenMC. No upstream source code is copied or bundled. It is not affiliated with or endorsed by upstream anvil-color plugin projects or their authors.
-
-## License
-
-MIT License (see `LICENSE`).
+This is an independent Blood implementation for BeichenMC. No third-party plugin source is bundled. Command and protocol names identify compatibility only; no affiliation or endorsement is implied.

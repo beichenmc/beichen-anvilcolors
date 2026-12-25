@@ -1,0 +1,256 @@
+/// Unit and VM-fuzz tests for `xb_anvilcolors`.
+namespace xb_anvilcolors
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "legacy color and formatting codes translate to section codes" {
+    let all = AnvilPermPolicy.all()
+    assert translate_anvil_name("&c&lMythic &aSword", .None, all) == "§c§lMythic §aSword"
+    assert translate_anvil_name("&0&9&F&K&O&R", .None, all) == "§0§9§f§k§o§r"
+    assert translate_anvil_name("Plain Blade", .Remove, all) == "Plain Blade"
+    assert translate_anvil_name("", .Remove, all) == ""
+    assert translate_anvil_name("&&cRed", .None, all) == "&§cRed"
+    assert translate_anvil_name("&zInvalid &", .None, all) == "&zInvalid &"
+}
+
+test "hex formats translate to bungee section sequences" {
+    let all = AnvilPermPolicy.all()
+    assert translate_anvil_name("&#FF00AAStar", .None, all) == "§x§f§f§0§0§a§aStar"
+    assert translate_anvil_name("#112233Blade", .None, all) == "§x§1§1§2§2§3§3Blade"
+    assert translate_anvil_name("&x&F&F&0&0&A&AGem", .None, all) == "§x§f§f§0§0§a§aGem"
+    assert translate_anvil_name("&X&a&B&c&D&e&F!", .None, all) == "§x§a§b§c§d§e§f!"
+}
+
+test "invalid hex sequences stay untouched" {
+    let all = AnvilPermPolicy.all()
+    let hex_only = AnvilPermPolicy { allow_color: false, allow_hex: true, allow_format: false }
+    assert translate_anvil_name("&#12345", .None, all) == "&#12345"
+    assert translate_anvil_name("#12345", .None, all) == "#12345"
+    assert translate_anvil_name("#ZZZZZZ", .None, all) == "#ZZZZZZ"
+    assert translate_anvil_name("&#GGGGGG", .None, all) == "&#GGGGGG"
+    // Truncated or non-hex &x sequences never trigger §x; with hex_only they stay verbatim.
+    assert translate_anvil_name("&x&F&F&0&0&A", .None, hex_only) == "&x&F&F&0&0&A"
+    assert translate_anvil_name("&x&G&F&0&0&A&A", .None, hex_only) == "&x&G&F&0&0&A&A"
+    // With legacy colors enabled, &x stays literal while valid trailing legacy codes still translate.
+    assert translate_anvil_name("&x&F&F&0&0&A", .None, all) == "&x§f§f§0§0§a"
+    assert translate_anvil_name("&x&G&F&0&0&A&A", .None, all) == "&x&G§f§0§0§a§a"
+}
+
+test "italics modes remove force and none behave distinctly" {
+    let all = AnvilPermPolicy.all()
+    assert translate_anvil_name("&cSword", .Remove, all) == "§r§cSword"
+    assert translate_anvil_name("&r&cSword", .Remove, all) == "§r§cSword"
+    assert translate_anvil_name("&cSword", .Force, all) == "§c§oSword"
+    assert translate_anvil_name("&c&oSword", .Force, all) == "§c§oSword"
+    assert translate_anvil_name("&#FF00AAHi", .Force, all) == "§x§f§f§0§0§a§a§oHi"
+    assert translate_anvil_name("&cSword", .None, all) == "§cSword"
+    assert translate_anvil_name("Plain", .Force, all) == "Plain"
+    assert translate_anvil_name("Plain", .None, all) == "Plain"
+}
+
+test "permission policy leaves unauthorized codes untouched" {
+    let none = AnvilPermPolicy.none()
+    assert translate_anvil_name("&c&l&#FF00AA#112233&x&F&F&0&0&A&A", .Remove, none)
+        == "&c&l&#FF00AA#112233&x&F&F&0&0&A&A"
+
+    let color_only = AnvilPermPolicy { allow_color: true, allow_hex: false, allow_format: false }
+    assert translate_anvil_name("&c&l&#FF00AA&x&F&F&0&0&A&A", .None, color_only)
+        == "§c&l&#FF00AA&x&F&F&0&0&A&A"
+
+    let hex_only = AnvilPermPolicy { allow_color: false, allow_hex: true, allow_format: false }
+    assert translate_anvil_name("&c&l#112233", .None, hex_only) == "&c&l§x§1§1§2§2§3§3"
+
+    let fmt_only = AnvilPermPolicy { allow_color: false, allow_hex: false, allow_format: true }
+    assert translate_anvil_name("&c&lHi", .None, fmt_only) == "&c§lHi"
+}
+
+test "rename enforces 50 visible char and 256 byte caps" {
+    let all = AnvilPermPolicy.all()
+    let long_plain = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..80u64 {
+        long_plain.push_byte(0x41u8)
+    }
+    let capped_plain = translate_anvil_name(long_plain.into_str_lossy(), .None, all)
+    assert count_visible_chars(capped_plain) == MAX_VISIBLE_CHARS
+    assert capped_plain.len() == MAX_VISIBLE_CHARS
+
+    let colored_long = std.bytes.Bytes.with_capacity(200u64)
+    colored_long.push_str("&c")
+    for _ in 0u64..60u64 {
+        colored_long.push_byte(0x42u8)
+    }
+    let capped_colored = translate_anvil_name(colored_long.into_str_lossy(), .Remove, all)
+    assert capped_colored.starts_with("§r§c")
+    assert count_visible_chars(capped_colored) == MAX_VISIBLE_CHARS
+    assert capped_colored.len() <= MAX_ENCODED_BYTES
+
+    let hex_spam = std.bytes.Bytes.with_capacity(320u64)
+    for _ in 0u64..20u64 {
+        hex_spam.push_str("#112233A")
+    }
+    let capped_hex = translate_anvil_name(hex_spam.into_str_lossy(), .Remove, all)
+    assert capped_hex.len() <= MAX_ENCODED_BYTES
+    assert count_visible_chars(capped_hex) <= MAX_VISIBLE_CHARS
+}
+
+test "anvil rename event respects op level and kv italics config" {
+    let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m) && m == "remove"
+
+    // Unauthorized player (op 0) gets raw text untouched
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 1u64, 1u64)
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "&cSword &#FF00AA"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "&cSword &#FF00AA"
+
+    // Op player (op 2) gets translated text with default Remove italics mode
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 2u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&cSword"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "§r§cSword"
+    assert ctx.counters.lookup(COUNTER_RENAMES) is .Some(c) && c == 1i64
+}
+
+test "anvilcolors commands update config and survive reload" {
+    let ctx = xb_api.HotPluginContext.new("xb_anvilcolors")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op denied
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_op_level = 1u8
+    ctx.text_arg = "/anvilcolors italics force"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Permission denied")
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m0) && m0 == "remove"
+
+    // Unrelated command ignored
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/help"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert ctx.reply_text.is_empty()
+
+    // Op sets italics force
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/anvilcolors italics force"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("force")
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m1) && m1 == "force"
+
+    // Reload command & HOT_EVENT_RELOAD preserve italics=force
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/anvilcolors reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("italics=force")
+
+    ctx.reload_count += 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 5u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KV_ITALICS_KEY) is .Some(m2) && m2 == "force"
+
+    // Anvil rename reflects persisted force mode
+    ctx.prepare_event(xb_api.HOT_EVENT_ANVIL_RENAME, 6u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&cAxe"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "§c§oAxe"
+
+    // Invalid italics value shows usage
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/anvilcolors italics bogus"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Usage:")
+
+    // Status reflects current config
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 8u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/anvilcolors status"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("italics=force")
+    assert ctx.reply_text.contains("translated=1")
+    assert ctx.reply_text.contains("reloads=1")
+}
+
+priv fn fuzz_alphabet(b: u8) -> u8 {
+    let idx = b.to_u64() % 20u64
+    if idx == 0u64 { 0x26u8 }      // &
+    else if idx == 1u64 { 0x23u8 } // #
+    else if idx == 2u64 { 0x78u8 } // x
+    else if idx == 3u64 { 0x63u8 } // c
+    else if idx == 4u64 { 0x6Cu8 } // l
+    else if idx == 5u64 { 0x6Fu8 } // o
+    else if idx == 6u64 { 0x72u8 } // r
+    else if idx == 7u64 { 0x30u8 } // 0
+    else if idx == 8u64 { 0x31u8 } // 1
+    else if idx == 9u64 { 0x39u8 } // 9
+    else if idx == 10u64 { 0x41u8 } // A
+    else if idx == 11u64 { 0x46u8 } // F
+    else if idx == 12u64 { 0x61u8 } // a
+    else if idx == 13u64 { 0x66u8 } // f
+    else if idx == 14u64 { 0x58u8 } // X
+    else if idx == 15u64 { 0x7Au8 } // z
+    else if idx == 16u64 { 0x47u8 } // G
+    else if idx == 17u64 { 0x53u8 } // S
+    else if idx == 18u64 { 0x20u8 } // space
+    else { 0x6Bu8 }                 // k
+}
+
+/// Pure-Blood VM-fuzzable invariant and determinism test.
+test "fuzz anvil translator enforces caps and determinism" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw = random.bytes(80u64)
+    let buf = std.bytes.Bytes.with_capacity(80u64)
+    for i in 0u64..raw.len() {
+        buf.push_byte(fuzz_alphabet(raw[i]))
+    }
+    let input = buf.into_str_lossy()
+    let mode_sel = if raw.len() > 0u64 { raw[0].to_u64() % 3u64 } else { 0u64 }
+    let mode: ItalicsMode = if mode_sel == 0u64 {
+        .Remove
+    } else if mode_sel == 1u64 {
+        .Force
+    } else {
+        .None
+    }
+    let flags = if raw.len() > 1u64 { raw[1].to_u64() } else { 7u64 }
+    let policy = AnvilPermPolicy {
+        allow_color: (flags & 1u64) != 0u64,
+        allow_hex: (flags & 2u64) != 0u64,
+        allow_format: (flags & 4u64) != 0u64,
+    }
+
+    let r1 = translate_anvil_name(input, mode, policy)
+    let r2 = translate_anvil_name(input, mode, policy)
+    assert r1 == r2
+    assert r1.len() <= MAX_ENCODED_BYTES
+    assert count_visible_chars(r1) <= MAX_VISIBLE_CHARS
+    if policy == AnvilPermPolicy.none() && input.len() <= MAX_VISIBLE_CHARS && !input.contains("§") {
+        assert r1 == input
+    }
+}
+
+test "raw section codes are stripped when policy denies them" {
+    assert translate_anvil_name("§c§lSword", .None, AnvilPermPolicy.none()) == "Sword"
+    let color_only = AnvilPermPolicy { allow_color: true, allow_hex: false, allow_format: false }
+    assert translate_anvil_name("§c§lSword", .None, color_only) == "§cSword"
+    let fmt_only = AnvilPermPolicy { allow_color: false, allow_hex: false, allow_format: true }
+    assert translate_anvil_name("§c§lSword", .None, fmt_only) == "§lSword"
+    assert translate_anvil_name("§x§f§f§0§0§0§0Red", .None, color_only) == "§f§f§0§0§0§0Red"
+    assert translate_anvil_name("§x§f§f§0§0§0§0Red", .None, AnvilPermPolicy.none()) == "Red"
+}
